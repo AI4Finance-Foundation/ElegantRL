@@ -121,7 +121,14 @@ class ReplayBuffer:  # for off-policy
         sample_len = self.cur_size - 1
 
         ids = th.randint(sample_len * self.num_seqs, size=(batch_size,), requires_grad=False, device=self.device)
-        self.ids0 = ids0 = th.fmod(ids, sample_len)  # ids % sample_len
+        ids0 = th.fmod(ids, sample_len)
+        if self.p != self.cur_size:
+            # After wraparound, p points to the oldest row. Only the newest lacks a successor.
+            ids0 = (ids0 + self.p) % self.cur_size
+            next_ids = (ids0 + 1) % self.cur_size
+        else:
+            next_ids = ids0 + 1
+        self.ids0 = ids0
         self.ids1 = ids1 = th.div(ids, sample_len, rounding_mode='floor')  # ids // sample_len
 
         return (
@@ -130,7 +137,7 @@ class ReplayBuffer:  # for off-policy
             self.rewards[ids0, ids1],
             self.undones[ids0, ids1],
             self.unmasks[ids0, ids1],
-            self.states[ids0 + 1, ids1],  # next_state
+            self.states[next_ids, ids1],  # next_state
         )
 
     def sample_for_per(self, batch_size: int) -> Tuple[TEN, TEN, TEN, TEN, TEN, TEN, TEN, TEN]:
