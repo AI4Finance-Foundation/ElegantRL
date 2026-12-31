@@ -22,6 +22,12 @@ if os.name == 'nt':  # if is WindowOS (Windows NT)
 '''train'''
 
 
+def _mean_exploration_reward(buffer_items: tuple, if_off_policy: bool) -> float:
+    """Return the mean exploration reward from off-policy or on-policy buffer items."""
+    rewards_index = 2 if if_off_policy else 3
+    return buffer_items[rewards_index].mean().item()
+
+
 def train_agent(args: Config, if_single_process: bool = False):
     if if_single_process:
         print(f"| train_agent_single_process() with GPU_ID {args.gpu_id}", flush=True)
@@ -119,7 +125,7 @@ def train_agent_single_process(args: Config):
             show_str = action_to_str(_action_ary=buffer_items[1].data.cpu())
         else:  # TODO PLAN add action_dist
             show_str = ''
-        exp_r = buffer_items[2].mean().item()
+        exp_r = _mean_exploration_reward(buffer_items, if_off_policy)
 
         th.set_grad_enabled(True)
         logging_tuple = agent.update_net(buffer)
@@ -340,7 +346,7 @@ class Learner(Process):
 
             '''Learner send actor and training log to Evaluator'''
             if if_train:
-                exp_r = buffer_items_tensor[2].mean().item()  # the average rewards of exploration
+                exp_r = _mean_exploration_reward(buffer_items_tensor, if_off_policy)  # the average rewards of exploration
                 self.eval_pipe.send((actor, num_steps, exp_r, logging_tuple))
 
         '''Learner send the terminal signal to workers after break the loop'''
