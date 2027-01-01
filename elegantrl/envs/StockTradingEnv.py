@@ -78,10 +78,10 @@ class StockTradingEnv:
             stock_action = action_int[index]
             adj_close_price = self.close_ary[self.day, index]  # `adjcp` denotes adjusted close price
             if stock_action > 0:  # buy_stock
-                delta_stock = min(self.amount // adj_close_price, stock_action)
+                delta_stock = min(self.amount // (adj_close_price * (1 + self.cost_pct)), stock_action)
                 self.amount -= adj_close_price * delta_stock * (1 + self.cost_pct)
                 self.shares[index] += delta_stock
-            elif self.shares[index] > 0:  # sell_stock
+            elif stock_action < 0 and self.shares[index] > 0:  # sell_stock
                 delta_stock = min(-stock_action, self.shares[index])
                 self.amount += adj_close_price * delta_stock * (1 - self.cost_pct)
                 self.shares[index] -= delta_stock
@@ -143,7 +143,7 @@ class StockTradingEnv:
 
 
 def _inplace_amount_shares_when_buy(amount, shares, stock_action, close, cost_pct):
-    stock_delta = th.min(stock_action, th.div(amount, close, rounding_mode='floor'))
+    stock_delta = th.min(stock_action, th.div(amount, close * (1 + cost_pct), rounding_mode='floor'))
     amount -= close * stock_delta * (1 + cost_pct)
     shares += stock_delta
     return th.zeros(1)
@@ -231,7 +231,7 @@ class StockTradingVecEnv:
 
         self.rewards = list()
         self.total_asset = self.vmap_get_total_asset(self.close_price[self.day], self.shares, self.amount)
-        return self.get_state()
+        return self.get_state(), {}
 
     def get_state(self):
         return self.vmap_get_state((self.amount * 2 ** -18).tanh(),
@@ -244,8 +244,7 @@ class StockTradingVecEnv:
         if self.day == 1:
             self.cumulative_returns = 0.
 
-        # action = action.clone()
-        action = th.ones_like(action)
+        action = action.clone()
         action[(-0.1 < action) & (action < 0.1)] = 0
         action_int = (action * self.max_stock).to(th.int32)
         # actions initially is scaled between -1 and 1
@@ -261,7 +260,7 @@ class StockTradingVecEnv:
                 self.amount[buy_idx] = part_amount
                 self.shares[buy_idx, i] = part_shares
 
-            sell_idx = th.where((action_int < 0) & (self.shares > 0))[0]
+            sell_idx = th.where((action_int[:, i] < 0) & (self.shares[:, i] > 0))[0]
             if sell_idx.shape[0] > 0:
                 part_amount = self.amount[sell_idx]
                 part_shares = self.shares[sell_idx, i]
@@ -308,9 +307,10 @@ class StockTradingVecEnv:
             self.cumulative_returns = (total_asset / self.initial_amount) * 100
             self.cumulative_returns = self.cumulative_returns.squeeze(1).cpu().data.tolist()
 
-        state = self.reset() if done else self.get_state()  # automatically reset in vectorized env
-        done = th.tensor(done, dtype=th.bool, device=self.device).expand(self.num_envs)
-        return state, reward, done, ()
+        state = self.reset()[0] if done else self.get_state()  # automatically reset in vectorized env
+        terminal = th.tensor(done, dtype=th.bool, device=self.device).expand(self.num_envs)
+        truncate = th.zeros_like(terminal)
+        return state, reward, terminal, truncate, {}
 
     def load_data_from_disk(self, tech_id_list=None):
         tech_id_list = [
