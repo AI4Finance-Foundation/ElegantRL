@@ -292,21 +292,25 @@ class AgentA2C(AgentPPO):
     def update_objectives(self, buffer: tuple[TEN, ...], update_t: int) -> tuple[float, float]:
         states, actions, unmasks, logprobs, advantages, reward_sums = buffer
 
-        buffer_size = states.shape[0]
-        indices = th.randint(buffer_size, size=(self.batch_size,), requires_grad=False)
-        state = states[indices]
-        action = actions[indices]
-        unmask = unmasks[indices]
-        # logprob = logprobs[indices]
-        advantage = advantages[indices]
-        reward_sum = reward_sums[indices]
+        sample_len = states.shape[0]
+        num_seqs = states.shape[1]
+        ids = th.randint(sample_len * num_seqs, size=(self.batch_size,), requires_grad=False, device=self.device)
+        ids0 = th.fmod(ids, sample_len)  # ids % sample_len
+        ids1 = th.div(ids, sample_len, rounding_mode='floor')  # ids // sample_len
+
+        state = states[ids0, ids1]
+        action = actions[ids0, ids1]
+        unmask = unmasks[ids0, ids1]
+        # logprob = logprobs[ids0, ids1]
+        advantage = advantages[ids0, ids1]
+        reward_sum = reward_sums[ids0, ids1]
 
         value = self.cri(state).squeeze(1)  # critic network predicts the reward_sum (Q value) of state
         obj_critic = (self.criterion(value, reward_sum) * unmask).mean()
         self.optimizer_backward(self.cri_optimizer, obj_critic)
 
         new_logprob, obj_entropy = self.act.get_logprob_entropy(state, action)
-        obj_actor = (advantage * new_logprob).mean()  # obj_actor without policy gradient clip
+        obj_actor = (advantage * new_logprob * unmask).mean()  # obj_actor without policy gradient clip
         self.optimizer_backward(self.act_optimizer, -obj_actor)
         return obj_critic.item(), obj_actor.item()
 
@@ -329,7 +333,7 @@ class AgentDiscretePPO(AgentPPO):
         self.if_use_v_trace = getattr(args, 'if_use_v_trace', True)
 
 
-class AgentDiscreteA2C(AgentDiscretePPO):
+class AgentDiscreteA2C(AgentDiscretePPO, AgentA2C):
     def __init__(self, net_dims: [int], state_dim: int, action_dim: int, gpu_id: int = 0, args: Config = Config()):
         AgentDiscretePPO.__init__(self, net_dims, state_dim, action_dim, gpu_id, args)
         self.if_off_policy = False
