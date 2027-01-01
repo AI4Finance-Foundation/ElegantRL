@@ -45,7 +45,7 @@ ElegantRL ([website](https://elegantrl.readthedocs.io/en/latest/index.html)) is 
 
 - **Elastic**: allows to elastically and automatically allocate computing resources on the cloud.
 
-- **Lightweight**: the core codes have <1,000 lines (check [Elegantrl_Helloworld](https://github.com/AI4Finance-Foundation/ElegantRL/tree/master/helloworld)).
+- **Lightweight**: the core codes have <1,000 lines (check [helloworld](helloworld)).
 
 - **Efficient**: in many testing cases (e.g., single-GPU/multi-GPU/GPU-cloud), we find it more efficient than [Ray RLlib](https://github.com/ray-project/ray). 
 
@@ -97,7 +97,7 @@ ElegantRL supports the following simulators:
 
 For beginners, we maintain [ElegantRL-Helloworld](https://github.com/AI4Finance-Foundation/ElegantRL/tree/master/helloworld) as a tutorial. Its goal is to get hands-on experience with ELegantRL.
 
-- Run the [tutorial code and learn about RL algorithms in this order: DQN -> DDPG -> PPO](https://github.com/AI4Finance-Foundation/ElegantRL/tree/master/elegantrl_helloworld)
+- Run the [tutorial code and learn about RL algorithms in this order: DQN -> DDPG -> PPO](helloworld)
 - Write the [suggestion for Eleagant_HelloWorld in github issue](https://github.com/AI4Finance-Foundation/ElegantRL/issues/135).
 
 One sentence summary: an agent (_agent.py_) with Actor-Critic networks (_net.py_) is trained (_run.py_) by interacting with an environment (_env.py_).
@@ -118,12 +118,11 @@ One sentence summary: an agent (_agent.py_) with Actor-Critic networks (_net.py_
   	- learner.py  # the learner class (update the networks, using the data in replay buffer)
   	- evaluator.py  # the evaluator class (evaluate the cumulative rewards of policy network)
   	- replay_buffer.py # the buffer class (save sequences of transitions for training)
-- **elegantrl_helloworld** # tutorial version
-  - config.py  # configurations (hyper-parameter)
-  - **agent.py**  # DRL algorithms
-  - **net.py**  # network architectures 
-  - **run.py**  # training loop
-  - **env.py**  # environments for RL training
+- **helloworld** # tutorial version
+  - erl_config.py  # configuration and hyperparameters
+  - **erl_agent.py**  # DRL algorithms and network architectures
+  - **erl_run.py**  # training loop
+  - **erl_env.py**  # environments for RL training
 
 - **examples** # a collection of example codes
 - **ready-to-run Google-Colab notebooks**
