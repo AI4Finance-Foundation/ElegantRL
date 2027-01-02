@@ -238,3 +238,41 @@ def test_replay_buffer_per_end_to_end_with_agent_td3():
         for tree in buf.sum_trees:
             beg = tree.capacity - 1
             assert th.isclose(tree.tree[0], tree.tree[beg : beg + buf.cur_size].sum())
+
+
+def test_sum_tree_wraparound_low_valid_priority_and_o_add_size_cum_rewards():
+    # Regression test: older valid leaves have priority 1.0 while invalid_id has priority 10.0.
+    buf = ReplayBuffer(max_size=10, state_dim=2, action_dim=1, gpu_id=-1, num_seqs=1, if_use_per=True)
+    buf.update(_make_transition_batch(0, 10, num_seqs=1))
+    buf.update(_make_transition_batch(10, 12, num_seqs=1))  # p=2, invalid_id=1
+    tree = buf.sum_trees[0]
+    probs = th.ones(10, dtype=th.float32)
+    probs[1] = 10.0
+    tree.update_ids(th.arange(10, dtype=th.long), probs)
+
+    invalid_id = (buf.p - 1) % buf.cur_size
+    assert invalid_id == 1
+    beg = tree.capacity - 1
+    end = beg + buf.cur_size
+    indices, weights = tree.important_sampling(2000, beg, end, per_beta=0.4, invalid_id=invalid_id)
+    assert (indices != invalid_id).all()
+    sampled_set = set(indices.tolist())
+    expected_valid = set(range(10)) - {invalid_id}
+    assert sampled_set == expected_valid
+    assert th.isfinite(weights).all() and (weights > 0).all()
+
+    # Verify update_cum_rewards only touches the O(add_size) newly written wrapped rows.
+    seen_lens = []
+
+    def tracking_cum(rewards, undones):
+        seen_lens.append(rewards.shape[0])
+        return rewards * 2.0
+
+    buf.cum_rewards.fill_(-999.0)
+    buf.update(_make_transition_batch(12, 15, num_seqs=1))  # wraps 1 row at [9:10] and 2 rows at [0:2]
+    assert buf.p == 4 and buf.add_size == 3
+    buf.update_cum_rewards(tracking_cum)
+    assert seen_lens == [3]
+    assert th.allclose(buf.cum_rewards[9:10], buf.rewards[9:10] * 2.0)
+    assert th.allclose(buf.cum_rewards[0:2], buf.rewards[0:2] * 2.0)
+    assert (buf.cum_rewards[4:9] == -999.0).all()

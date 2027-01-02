@@ -224,12 +224,22 @@ class ReplayBuffer:  # for off-policy
             self.if_full = self.cur_size == self.max_size
 
     def update_cum_rewards(self, get_cumulative_rewards):
+        if self.add_size <= 0:
+            return
         if self.p >= self.add_size:
             p1 = self.p
             p0 = self.p - self.add_size
             cum_rewards = get_cumulative_rewards(rewards=self.rewards[p0:p1, :],
                                                  undones=self.undones[p0:p1, :])
             self.cum_rewards[p0:p1, :] = cum_rewards
+        elif self.add_size < self.max_size:
+            tail_len = self.add_size - self.p
+            tail_start = self.max_size - tail_len
+            rewards = th.cat((self.rewards[tail_start:self.max_size, :], self.rewards[0:self.p, :]), dim=0)
+            undones = th.cat((self.undones[tail_start:self.max_size, :], self.undones[0:self.p, :]), dim=0)
+            cum_rewards = get_cumulative_rewards(rewards=rewards, undones=undones)
+            self.cum_rewards[tail_start:self.max_size, :] = cum_rewards[:tail_len]
+            self.cum_rewards[0:self.p, :] = cum_rewards[tail_len:]
         else:
             p2 = self.max_size - self.p
             rewards = th.cat((self.rewards[self.p:self.max_size, :], self.rewards[0:self.p, :]), dim=0)
@@ -303,7 +313,7 @@ class SumTree:
         for depth in range(self.depth - 1):  # propagate the change through tree
             l_id = 2 * p_id + 1  # the leaf's left node
             r_id = l_id + 1  # the leaf's right node
-            if v < self.tree[l_id]:
+            if self.tree[r_id] == 0.0 or v < self.tree[l_id]:
                 p_id = l_id
             else:
                 v -= self.tree[l_id]
@@ -327,14 +337,29 @@ class SumTree:
         inv_leaf = (self.capacity - 1 + invalid_id) if invalid_id is not None else -1
         inv_prob = float(self.tree[inv_leaf]) if 0 <= inv_leaf < self.max_len else 0.0
         valid_total = max(0.0, float(self.tree[0]) - inv_prob)
-        values = (th.arange(batch_size) + th.rand(batch_size)) * (valid_total / batch_size)
-        if invalid_id is not None:
-            left_mass = self._prefix_sum(inv_leaf)
-            values = th.where(values >= left_mass, values + inv_prob, values)
+        if valid_total <= 0.0:
+            values = th.zeros(batch_size, dtype=th.float32)
+        else:
+            values = (th.arange(batch_size, dtype=th.float32) + th.rand(batch_size)) * (valid_total / batch_size)
+            max_v = max(0.0, valid_total * (1.0 - 1e-6))
+            if invalid_id is not None:
+                left_mass = self._prefix_sum(inv_leaf)
+                right_mass = max(0.0, valid_total - left_mass)
+                if right_mass <= 0.0:
+                    # All valid mass lies left of inv_leaf: keep strictly below left_mass so
+                    # float32 rounding cannot spill into inv_leaf, while get_leaf_id_and_value
+                    # skips any zero-priority subtrees.
+                    values = th.clamp(values, min=0.0, max=max(0.0, min(max_v, left_mass * (1.0 - 1e-6))))
+                else:
+                    # Clamp stratified targets to [0, valid_total) BEFORE shifting past inv_leaf,
+                    # so shifted targets stay in [0, left_mass) U [left_mass + inv_prob, tree[0]).
+                    values = th.clamp(values, min=0.0, max=max_v)
+                    values = th.where(values >= left_mass, values + inv_prob, values)
+            else:
+                values = th.clamp(values, min=0.0, max=max_v)
 
         # get proportional prioritization
-        max_v = max(0.0, valid_total * (1.0 - 1e-6))
-        leaf_ids, leaf_values = list(zip(*[self.get_leaf_id_and_value(min(float(v), max_v)) for v in values]))
+        leaf_ids, leaf_values = list(zip(*[self.get_leaf_id_and_value(float(v)) for v in values]))
         leaf_ids = th.tensor(leaf_ids, dtype=th.long)
         leaf_values = th.tensor(leaf_values, dtype=th.float32)
 
