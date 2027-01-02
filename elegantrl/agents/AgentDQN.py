@@ -46,7 +46,7 @@ class AgentDQN(AgentBase):
             next_q = self.cri_target.get_q_value(next_state).max(dim=1)[0]  # next q_values
             q_label = reward + undone * self.gamma * next_q
 
-        q_value = self.cri.get_q_value(state).squeeze(-1).gather(dim=1, index=action.long())
+        q_value = self.cri.get_q_value(state).gather(dim=1, index=action.unsqueeze(1).long()).squeeze(1)
         td_error = self.criterion(q_value, q_label) * unmask
         if self.if_use_per:
             obj_critic = (td_error * is_weight).mean()
@@ -213,7 +213,9 @@ class QNetDuel(QNetBase):  # Dueling DQN
 
     def get_q_value(self, state: TEN) -> TEN:
         s_enc = self.net_state(state)  # encoded state
-        q_value = self.net_val(s_enc)
+        q_val = self.net_val(s_enc)  # q value
+        q_adv = self.net_adv(s_enc)  # advantage value
+        q_value = q_val - q_val.mean(dim=1, keepdim=True) + q_adv  # dueling Q value
         return q_value
 
 
