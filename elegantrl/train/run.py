@@ -35,11 +35,11 @@ def train_agent(args: Config, if_single_process: bool = False):
     elif len(args.learner_gpu_ids) == 0:
         print(f"| train_agent_multiprocessing() with GPU_ID {args.gpu_id}", flush=True)
         train_agent_multiprocessing(args)
-    elif len(args.learner_gpu_ids) != 0:
+    elif len(args.learner_gpu_ids) >= 2:
         print(f"| train_agent_multiprocessing_multi_gpu() with GPU_ID {args.learner_gpu_ids}", flush=True)
         train_agent_multiprocessing_multi_gpu(args)
     else:
-        ValueError(f"| run.py train_agent: args.learner_gpu_ids = {args.learner_gpu_ids}")
+        raise ValueError(f"| run.py train_agent: args.learner_gpu_ids = {args.learner_gpu_ids}")
 
 
 def train_agent_single_process(args: Config):
@@ -129,7 +129,8 @@ def train_agent_single_process(args: Config):
 
         th.set_grad_enabled(True)
         logging_tuple = agent.update_net(buffer)
-        logging_tuple = (*logging_tuple, agent.explore_rate, show_str)
+        explore_rate = getattr(agent, 'explore_rate', 0.0)
+        logging_tuple = (*logging_tuple, explore_rate, show_str)
         th.set_grad_enabled(False)
 
         evaluator.evaluate_and_save(actor=agent.act, steps=horizon_len, exp_r=exp_r, logging_tuple=logging_tuple)
@@ -237,7 +238,7 @@ class Learner(Process):
         elif len(args.learner_gpu_ids) == 0:
             assert self.learners_pipe is None
         elif len(args.learner_gpu_ids) == 1:
-            ValueError("| Learner: suggest to set `args.learner_gpu_ids=()` in default")
+            raise ValueError("| Learner: suggest to set `args.learner_gpu_ids=()` in default")
 
         '''Learner init agent'''
         agent = args.agent_class(args.net_dims, args.state_dim, args.action_dim, gpu_id=args.gpu_id, args=args)
@@ -290,6 +291,7 @@ class Learner(Process):
             buffer_items_tensor = (states, actions, logprobs, rewards, undones, unmasks)
 
         if_train = True
+        has_pending_eval = False
         while if_train:
             actor = agent.act
             actor = deepcopy(actor).cpu() if os.name == 'nt' else actor  # WindowsNT_OS can only send cpu_tensor
@@ -310,7 +312,7 @@ class Learner(Process):
 
             '''COMMUNICATE between Learners: Learner send actor to other Learners'''
             _buffer_len = num_envs * num_workers
-            _buffer_items_tensor = [t[:, :_buffer_len].cpu().detach_() for t in buffer_items_tensor]
+            _buffer_items_tensor = [t[:, :_buffer_len].detach().cpu() for t in buffer_items_tensor]
             for shift_id in range(num_communications):
                 _learner_pipe = self.learners_pipe[learner_id][0]
                 _learner_pipe.send(_buffer_items_tensor)
@@ -341,13 +343,14 @@ class Learner(Process):
                 if_train = self.eval_pipe.recv()  # True means evaluator in idle moments.
                 # actor = agent.act
                 # actor = deepcopy(actor).cpu() if os.name == 'nt' else actor  # WindowsNT_OS can only send cpu_tensor
-            else:
+            elif has_pending_eval:
                 actor = None
 
             '''Learner send actor and training log to Evaluator'''
             if if_train:
                 exp_r = _mean_exploration_reward(buffer_items_tensor, if_off_policy)  # the average rewards of exploration
                 self.eval_pipe.send((actor, num_steps, exp_r, logging_tuple))
+                has_pending_eval = True
 
         '''Learner send the terminal signal to workers after break the loop'''
         print("| Learner Close Worker", flush=True)
