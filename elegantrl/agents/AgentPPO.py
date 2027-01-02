@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 import torch as th
 from torch import nn
@@ -7,6 +9,8 @@ from .AgentBase import build_mlp, layer_init_with_orthogonal
 from ..train import Config
 
 TEN = th.Tensor
+_HALF_LOG_2PI = 0.5 * math.log(2.0 * math.pi)
+_ENTROPY_CONST = 0.5 + _HALF_LOG_2PI
 
 
 class AgentPPO(AgentBase):
@@ -21,6 +25,8 @@ class AgentPPO(AgentBase):
 
         self.act = ActorPPO(net_dims=net_dims, state_dim=state_dim, action_dim=action_dim).to(self.device)
         self.cri = CriticPPO(net_dims=net_dims, state_dim=state_dim, action_dim=action_dim).to(self.device)
+        self.act_target = self.act
+        self.cri_target = self.cri
         self.act_optimizer = th.optim.Adam(self.act.parameters(), self.learning_rate)
         self.cri_optimizer = th.optim.Adam(self.cri.parameters(), self.learning_rate)
 
@@ -31,6 +37,7 @@ class AgentPPO(AgentBase):
 
         self.if_use_v_trace = getattr(args, 'if_use_v_trace', True)
 
+    @th.no_grad()
     def _explore_one_env(self, env, horizon_len: int, if_random: bool = False) -> tuple[TEN, TEN, TEN, TEN, TEN, TEN]:
         """
         Collect trajectories through the actor-environment interaction for a **single** environment instance.
@@ -46,13 +53,13 @@ class AgentPPO(AgentBase):
             `undones.shape == (horizon_len, num_envs)`
             `unmasks.shape == (horizon_len, num_envs)`
         """
-        states = th.zeros((horizon_len, self.state_dim), dtype=th.float32).to(self.device)
-        actions = th.zeros((horizon_len, self.action_dim), dtype=th.float32).to(self.device) \
-            if not self.if_discrete else th.zeros(horizon_len, dtype=th.int32).to(self.device)
-        logprobs = th.zeros(horizon_len, dtype=th.float32).to(self.device)
-        rewards = th.zeros(horizon_len, dtype=th.float32).to(self.device)
-        terminals = th.zeros(horizon_len, dtype=th.bool).to(self.device)
-        truncates = th.zeros(horizon_len, dtype=th.bool).to(self.device)
+        states = th.empty((horizon_len, self.state_dim), dtype=th.float32, device=self.device)
+        actions = th.empty((horizon_len, self.action_dim), dtype=th.float32, device=self.device) \
+            if not self.if_discrete else th.empty(horizon_len, dtype=th.int32, device=self.device)
+        logprobs = th.empty(horizon_len, dtype=th.float32, device=self.device)
+        rewards = th.empty(horizon_len, dtype=th.float32, device=self.device)
+        terminals = th.empty(horizon_len, dtype=th.bool, device=self.device)
+        truncates = th.empty(horizon_len, dtype=th.bool, device=self.device)
 
         state = self.last_state  # shape == (1, state_dim) for a single env.
         convert = self.act.convert_action_for_env
@@ -84,6 +91,7 @@ class AgentPPO(AgentBase):
         unmasks = th.logical_not(truncates).view((horizon_len, 1))
         return states, actions, logprobs, rewards, undones, unmasks
 
+    @th.no_grad()
     def _explore_vec_env(self, env, horizon_len: int, if_random: bool = False) -> tuple[TEN, TEN, TEN, TEN, TEN, TEN]:
         """
         Collect trajectories through the actor-environment interaction for a **vectorized** environment instance.
@@ -98,13 +106,13 @@ class AgentPPO(AgentBase):
             `undones.shape == (horizon_len, num_envs)`
             `unmasks.shape == (horizon_len, num_envs)`
         """
-        states = th.zeros((horizon_len, self.num_envs, self.state_dim), dtype=th.float32).to(self.device)
-        actions = th.zeros((horizon_len, self.num_envs, self.action_dim), dtype=th.float32).to(self.device) \
-            if not self.if_discrete else th.zeros((horizon_len, self.num_envs), dtype=th.int32).to(self.device)
-        logprobs = th.zeros((horizon_len, self.num_envs), dtype=th.float32).to(self.device)
-        rewards = th.zeros((horizon_len, self.num_envs), dtype=th.float32).to(self.device)
-        terminals = th.zeros((horizon_len, self.num_envs), dtype=th.bool).to(self.device)
-        truncates = th.zeros((horizon_len, self.num_envs), dtype=th.bool).to(self.device)
+        states = th.empty((horizon_len, self.num_envs, self.state_dim), dtype=th.float32, device=self.device)
+        actions = th.empty((horizon_len, self.num_envs, self.action_dim), dtype=th.float32, device=self.device) \
+            if not self.if_discrete else th.empty((horizon_len, self.num_envs), dtype=th.int32, device=self.device)
+        logprobs = th.empty((horizon_len, self.num_envs), dtype=th.float32, device=self.device)
+        rewards = th.empty((horizon_len, self.num_envs), dtype=th.float32, device=self.device)
+        terminals = th.empty((horizon_len, self.num_envs), dtype=th.bool, device=self.device)
+        truncates = th.empty((horizon_len, self.num_envs), dtype=th.bool, device=self.device)
 
         state = self.last_state  # shape == (num_envs, state_dim) for a vectorized env.
 
@@ -128,9 +136,21 @@ class AgentPPO(AgentBase):
         unmasks = th.logical_not(truncates)
         return states, actions, logprobs, rewards, undones, unmasks
 
+    @th.no_grad()
     def explore_action(self, state: TEN) -> tuple[TEN, TEN]:
         actions, logprobs = self.act.get_action(state)
         return actions, logprobs
+
+    @staticmethod
+    def _normalize_advantages(advantages: TEN) -> TEN:
+        adv_sample = advantages[::4, ::4]
+        if adv_sample.numel() > 1:
+            adv_std = adv_sample.std()
+        elif advantages.numel() > 1:
+            adv_std = advantages.std()
+        else:
+            adv_std = advantages.new_zeros(())
+        return (advantages - advantages.mean()) / (adv_std + 1e-5)
 
     def update_net(self, buffer) -> tuple[float, float, float]:
         buffer_size = buffer[0].shape[0]
@@ -146,7 +166,7 @@ class AgentPPO(AgentBase):
             reward_sums = advantages + values  # reward_sums.shape == (buffer_size, )
             del rewards, undones, values
 
-            advantages = (advantages - advantages.mean()) / (advantages[::4, ::4].std() + 1e-5)  # avoid CUDA OOM
+            advantages = self._normalize_advantages(advantages)
             assert logprobs.shape == advantages.shape == reward_sums.shape == (buffer_size, states.shape[1])
         buffer = states, actions, unmasks, logprobs, advantages, reward_sums
 
@@ -155,15 +175,18 @@ class AgentPPO(AgentBase):
         obj_critics = []
         obj_actors = []
 
+        prev_grad_enabled = th.is_grad_enabled()
         th.set_grad_enabled(True)
-        update_times = int(buffer_size * self.repeat_times / self.batch_size)
-        assert update_times >= 1
-        for update_t in range(update_times):
-            obj_critic, obj_actor, obj_entropy = self.update_objectives(buffer, update_t)
-            obj_entropies.append(obj_entropy)
-            obj_critics.append(obj_critic)
-            obj_actors.append(obj_actor)
-        th.set_grad_enabled(False)
+        try:
+            update_times = int(buffer_size * self.repeat_times / self.batch_size)
+            assert update_times >= 1
+            for update_t in range(update_times):
+                obj_critic, obj_actor, obj_entropy = self.update_objectives(buffer, update_t)
+                obj_entropies.append(obj_entropy)
+                obj_critics.append(obj_critic)
+                obj_actors.append(obj_actor)
+        finally:
+            th.set_grad_enabled(prev_grad_enabled)
 
         obj_entropy_avg = np.array(obj_entropies).mean() if len(obj_entropies) else 0.0
         obj_critic_avg = np.array(obj_critics).mean() if len(obj_critics) else 0.0
@@ -193,10 +216,9 @@ class AgentPPO(AgentBase):
         new_logprob, entropy = self.act.get_logprob_entropy(state, action)
         ratio = (new_logprob - logprob.detach()).exp()
 
-        # surrogate1 = advantage * ratio
-        # surrogate2 = advantage * ratio.clamp(1 - self.ratio_clip, 1 + self.ratio_clip)
-        # surrogate = th.min(surrogate1, surrogate2)  # save as below
-        surrogate = advantage * ratio * th.where(advantage.gt(0), 1 - self.ratio_clip, 1 + self.ratio_clip)
+        surrogate1 = advantage * ratio
+        surrogate2 = advantage * ratio.clamp(1.0 - self.ratio_clip, 1.0 + self.ratio_clip)
+        surrogate = th.minimum(surrogate1, surrogate2)
 
         obj_surrogate = (surrogate * unmask).mean()  # major actor objective
         obj_entropy = (entropy * unmask).mean()  # minor actor objective
@@ -207,13 +229,14 @@ class AgentPPO(AgentBase):
     def get_advantages(self, states: TEN, rewards: TEN, undones: TEN, unmasks: TEN, values: TEN) -> TEN:
         advantages = th.empty_like(values)  # advantage value
 
-        # update undones rewards when truncated
+        # update undones rewards when truncated without mutating caller buffers
         truncated = th.logical_not(unmasks)
         if th.any(truncated):
+            rewards = rewards.clone()
             rewards[truncated] += self.cri(states[truncated]).squeeze(1).detach()
-            undones[truncated] = False
-
-        masks = undones * self.gamma
+            masks = undones.masked_fill(truncated, 0) * self.gamma
+        else:
+            masks = undones * self.gamma
         horizon_len = rewards.shape[0]
 
         next_state = self.last_state.clone()
@@ -268,7 +291,7 @@ class AgentA2C(AgentPPO):
             reward_sums = advantages + values  # reward_sums.shape == (buffer_size, )
             del rewards, undones, values
 
-            advantages = (advantages - advantages.mean()) / (advantages[::4, ::4].std() + 1e-5)  # avoid CUDA OOM
+            advantages = self._normalize_advantages(advantages)
             assert logprobs.shape == advantages.shape == reward_sums.shape == (buffer_size, states.shape[1])
         buffer = states, actions, unmasks, logprobs, advantages, reward_sums
 
@@ -276,14 +299,17 @@ class AgentA2C(AgentPPO):
         obj_critics = []
         obj_actors = []
 
+        prev_grad_enabled = th.is_grad_enabled()
         th.set_grad_enabled(True)
-        update_times = int(buffer_size * self.repeat_times / self.batch_size)
-        assert update_times >= 1
-        for update_t in range(update_times):
-            obj_critic, obj_actor = self.update_objectives(buffer, update_t)
-            obj_critics.append(obj_critic)
-            obj_actors.append(obj_actor)
-        th.set_grad_enabled(False)
+        try:
+            update_times = int(buffer_size * self.repeat_times / self.batch_size)
+            assert update_times >= 1
+            for update_t in range(update_times):
+                obj_critic, obj_actor = self.update_objectives(buffer, update_t)
+                obj_critics.append(obj_critic)
+                obj_actors.append(obj_actor)
+        finally:
+            th.set_grad_enabled(prev_grad_enabled)
 
         obj_critic_avg = np.array(obj_critics).mean() if len(obj_critics) else 0.0
         obj_actor_avg = np.array(obj_actors).mean() if len(obj_actors) else 0.0
@@ -318,6 +344,8 @@ class AgentDiscretePPO(AgentPPO):
 
         self.act = ActorDiscretePPO(net_dims=net_dims, state_dim=state_dim, action_dim=action_dim).to(self.device)
         self.cri = CriticPPO(net_dims=net_dims, state_dim=state_dim, action_dim=action_dim).to(self.device)
+        self.act_target = self.act
+        self.cri_target = self.cri
         self.act_optimizer = th.optim.Adam(self.act.parameters(), self.learning_rate)
         self.cri_optimizer = th.optim.Adam(self.cri.parameters(), self.learning_rate)
 
@@ -336,6 +364,8 @@ class AgentDiscreteA2C(AgentDiscretePPO):
 
         self.act = ActorDiscretePPO(net_dims=net_dims, state_dim=state_dim, action_dim=action_dim).to(self.device)
         self.cri = CriticPPO(net_dims=net_dims, state_dim=state_dim, action_dim=action_dim).to(self.device)
+        self.act_target = self.act
+        self.cri_target = self.cri
         self.act_optimizer = th.optim.Adam(self.act.parameters(), self.learning_rate)
         self.cri_optimizer = th.optim.Adam(self.cri.parameters(), self.learning_rate)
 
@@ -370,19 +400,18 @@ class ActorPPO(th.nn.Module):
         action_avg = self.net(state)
         action_std = self.action_std_log.exp()
 
-        dist = self.ActionDist(action_avg, action_std)
-        action = dist.sample()
-        logprob = dist.log_prob(action).sum(1)
+        with th.no_grad():
+            action = th.normal(action_avg, action_std)
+        logprob = (-0.5 * ((action - action_avg) / action_std).square() - (self.action_std_log + _HALF_LOG_2PI)).sum(1)
         return action, logprob
 
     def get_logprob_entropy(self, state: TEN, action: TEN) -> tuple[TEN, TEN]:
         state = self.state_norm(state)
         action_avg = self.net(state)
-        action_std = self.action_std_log.exp()
+        inv_std = (-self.action_std_log).exp()
 
-        dist = self.ActionDist(action_avg, action_std)
-        logprob = dist.log_prob(action).sum(1)
-        entropy = dist.entropy().sum(1)
+        logprob = (-0.5 * ((action - action_avg) * inv_std).square() - (self.action_std_log + _HALF_LOG_2PI)).sum(1)
+        entropy = (self.action_std_log.sum() + action_avg.shape[1] * _ENTROPY_CONST).expand(action_avg.shape[0])
         return logprob, entropy
 
     @staticmethod
@@ -401,20 +430,23 @@ class ActorDiscretePPO(ActorPPO):
         a_prob = self.net(state)  # action_prob without softmax
         return a_prob.argmax(dim=1)  # get the indices of discrete action
 
-    def get_action(self, state: TEN) -> (TEN, TEN):
+    def get_action(self, state: TEN) -> tuple[TEN, TEN]:
         state = self.state_norm(state)
-        a_prob = self.soft_max(self.net(state))
-        a_dist = self.ActionDist(a_prob)
-        action = a_dist.sample()
-        logprob = a_dist.log_prob(action)
+        logits = self.net(state)
+        log_probs = th.log_softmax(logits, dim=-1)
+        action = th.multinomial(log_probs.exp(), num_samples=1).squeeze(1)
+        logprob = log_probs.gather(1, action.unsqueeze(1)).squeeze(1)
         return action, logprob
 
-    def get_logprob_entropy(self, state: TEN, action: TEN) -> (TEN, TEN):
+    def get_logprob_entropy(self, state: TEN, action: TEN) -> tuple[TEN, TEN]:
         state = self.state_norm(state)
-        a_prob = self.soft_max(self.net(state))  # action.shape == (batch_size, 1), action.dtype = th.int
-        dist = self.ActionDist(a_prob)
-        logprob = dist.log_prob(action)
-        entropy = dist.entropy()
+        logits = self.net(state)
+        log_probs = th.log_softmax(logits, dim=-1)
+        action_idx = action.long()
+        if action_idx.ndim == 2 and action_idx.shape[1] == 1:
+            action_idx = action_idx.squeeze(1)
+        logprob = log_probs.gather(1, action_idx.unsqueeze(1)).squeeze(1)
+        entropy = -(log_probs.exp() * log_probs).sum(dim=-1)
         return logprob, entropy
 
     @staticmethod
