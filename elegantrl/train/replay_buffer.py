@@ -106,8 +106,9 @@ class ReplayBuffer:  # for off-policy
 
         if self.if_use_per:
             '''data_ids for single env'''
-            data_ids = th.arange(self.p, p, dtype=th.long, device=self.device)
-            if p > self.max_size:
+            p_end = self.p + self.add_size
+            data_ids = th.arange(self.p, p_end, dtype=th.long, device=self.device)
+            if p_end > self.max_size:
                 data_ids = th.fmod(data_ids, self.max_size)
 
             '''apply data_ids for vectorized env'''
@@ -141,8 +142,9 @@ class ReplayBuffer:  # for off-policy
         )
 
     def sample_for_per(self, batch_size: int) -> Tuple[TEN, TEN, TEN, TEN, TEN, TEN, TEN, TEN]:
-        beg = -self.max_size
-        end = (self.cur_size - self.max_size) if (self.cur_size < self.max_size) else -1
+        beg = self.sum_trees[0].capacity - 1
+        end = beg + self.cur_size
+        invalid_id = (self.p - 1) % self.cur_size
 
         '''get is_indices, is_weights'''
         is_indices: list = []
@@ -152,27 +154,31 @@ class ReplayBuffer:  # for off-policy
         sub_batch_size = batch_size // self.num_seqs
         for env_i in range(self.num_seqs):
             sum_tree = self.sum_trees[env_i]
-            _is_indices, _is_weights = sum_tree.important_sampling(batch_size, beg, end, self.per_beta)
-            is_indices.append(_is_indices + sub_batch_size * env_i)
+            _is_indices, _is_weights = sum_tree.important_sampling(
+                sub_batch_size, beg, end, self.per_beta, invalid_id=invalid_id
+            )
+            is_indices.append(_is_indices)
             is_weights.append(_is_weights)
 
         is_indices: TEN = th.hstack(is_indices).to(self.device)
         is_weights: TEN = th.hstack(is_weights).to(self.device)
 
-        self.ids0 = ids0 = th.fmod(is_indices, self.cur_size)  # is_indices % sample_len
-        self.ids1 = ids1 = th.div(is_indices, self.cur_size, rounding_mode='floor')  # is_indices // sample_len
+        self.ids0 = ids0 = is_indices
+        self.ids1 = ids1 = th.arange(self.num_seqs, device=self.device).repeat_interleave(sub_batch_size)
+        next_ids = (ids0 + 1) % self.cur_size if self.p != self.cur_size else ids0 + 1
         return (
             self.states[ids0, ids1],
             self.actions[ids0, ids1],
             self.rewards[ids0, ids1],
             self.undones[ids0, ids1],
             self.unmasks[ids0, ids1],
-            self.states[ids0 + 1, ids1],  # next_state
+            self.states[next_ids, ids1],  # next_state
             is_weights,  # important sampling weights
             is_indices,  # important sampling indices
         )
 
     def td_error_update_for_per(self, is_indices: TEN, td_error: TEN):  # td_error = (q-q).detach_().abs()
+        td_error = td_error.reshape(-1)
         prob = td_error.clamp(1e-8, 10).pow(self.per_alpha)
 
         # self.sum_tree.update_ids(is_indices.cpu(), prob.cpu())
@@ -221,13 +227,16 @@ class ReplayBuffer:  # for off-policy
         if self.p >= self.add_size:
             p1 = self.p
             p0 = self.p - self.add_size
-
+            cum_rewards = get_cumulative_rewards(rewards=self.rewards[p0:p1, :],
+                                                 undones=self.undones[p0:p1, :])
+            self.cum_rewards[p0:p1, :] = cum_rewards
         else:
-            p1 = self.max_size
-            p0 = p1 - self.add_size
-        cum_rewards = get_cumulative_rewards(rewards=self.rewards[p0:p1, :],
-                                             undones=self.undones[p0:p1, :])
-        self.cum_rewards[p0:p1, :] = cum_rewards
+            p2 = self.max_size - self.p
+            rewards = th.cat((self.rewards[self.p:self.max_size, :], self.rewards[0:self.p, :]), dim=0)
+            undones = th.cat((self.undones[self.p:self.max_size, :], self.undones[0:self.p, :]), dim=0)
+            cum_rewards = get_cumulative_rewards(rewards=rewards, undones=undones)
+            self.cum_rewards[self.p:self.max_size, :] = cum_rewards[:p2]
+            self.cum_rewards[0:self.p, :] = cum_rewards[p2:]
 
 
 class SumTree:
@@ -239,32 +248,45 @@ class SumTree:
 
     def __init__(self, buf_len: int):
         self.buf_len = buf_len  # replay buffer len
-        self.max_len = (buf_len - 1) + buf_len  # parent_nodes_num + leaf_nodes_num
-        self.depth = math.ceil(math.log2(self.max_len))
+        self.capacity = 1 << max(0, (buf_len - 1).bit_length())
+        self.max_len = 2 * self.capacity - 1  # parent_nodes_num + leaf_nodes_num
+        self.depth = self.capacity.bit_length()
 
         self.tree = th.zeros(self.max_len, dtype=th.float32)
 
+    def _prefix_sum(self, tree_id: int) -> float:
+        total = 0.0
+        node = tree_id
+        while node > 0:
+            parent = (node - 1) // 2
+            if node == 2 * parent + 2:
+                total += float(self.tree[2 * parent + 1])
+            node = parent
+        return total
+
     def update_id(self, data_id: int, prob=10):  # 10 is max_prob
-        tree_id = data_id + self.buf_len - 1
+        tree_id = data_id + self.capacity - 1
 
         delta = prob - self.tree[tree_id]
         self.tree[tree_id] = prob
+        tree_id = (tree_id - 1) // 2
 
-        for depth in range(self.depth - 2):  # propagate the change through tree
-            tree_id = (tree_id - 1) // 2  # faster than the recursive loop
+        while tree_id >= 0:  # propagate the change through tree
             self.tree[tree_id] += delta
+            tree_id = (tree_id - 1) // 2
 
     def update_ids(self, data_ids: TEN, prob: TEN = 10.):  # 10 is max_prob
-        l_ids = data_ids + self.buf_len - 1
+        l_ids = data_ids + self.capacity - 1
 
         self.tree[l_ids] = prob
-        for depth in range(self.depth - 2):  # propagate the change through tree
-            p_ids = ((l_ids - 1) // 2).unique()  # parent indices
-            l_ids = p_ids * 2 + 1  # left children indices
-            r_ids = l_ids + 1  # right children indices
-            self.tree[p_ids] = self.tree[l_ids] + self.tree[r_ids]
+        l_ids = th.div(l_ids - 1, 2, rounding_mode='floor').unique()  # parent indices
+        while (l_ids >= 0).any():  # propagate the change through tree
+            p_ids = l_ids[l_ids >= 0]
+            c_l_ids = p_ids * 2 + 1  # left children indices
+            c_r_ids = c_l_ids + 1  # right children indices
+            self.tree[p_ids] = self.tree[c_l_ids] + self.tree[c_r_ids]
 
-            l_ids = p_ids
+            l_ids = th.div(p_ids - 1, 2, rounding_mode='floor').unique()
 
     def get_leaf_id_and_value(self, v) -> Tuple[int, float]:
         """Tree structure and array storage:
@@ -278,29 +300,56 @@ class SumTree:
         """
         p_id = 0  # the leaf's parent node
 
-        for depth in range(self.depth - 2):  # propagate the change through tree
-            l_id = min(2 * p_id + 1, self.max_len - 1)  # the leaf's left node
+        for depth in range(self.depth - 1):  # propagate the change through tree
+            l_id = 2 * p_id + 1  # the leaf's left node
             r_id = l_id + 1  # the leaf's right node
-            if v <= self.tree[l_id]:
+            if v < self.tree[l_id]:
                 p_id = l_id
             else:
                 v -= self.tree[l_id]
                 p_id = r_id
         return p_id, float(self.tree[p_id])  # leaf_id and leaf_value
 
-    def important_sampling(self, batch_size: int, beg: int, end: int, per_beta: float) -> Tuple[TEN, TEN]:
+    def important_sampling(
+        self,
+        batch_size: int,
+        beg: int,
+        end: int,
+        per_beta: float,
+        invalid_id: int = None,
+    ) -> Tuple[TEN, TEN]:
+        if beg < 0:
+            cur_size = self.buf_len if end == -1 else max(0, end - beg)
+            beg = self.capacity - 1
+            end = beg + cur_size
+
         # get random values for searching indices with proportional prioritization
-        values = (th.arange(batch_size) + th.rand(batch_size)) * (self.tree[0] / batch_size)
+        inv_leaf = (self.capacity - 1 + invalid_id) if invalid_id is not None else -1
+        inv_prob = float(self.tree[inv_leaf]) if 0 <= inv_leaf < self.max_len else 0.0
+        valid_total = max(0.0, float(self.tree[0]) - inv_prob)
+        values = (th.arange(batch_size) + th.rand(batch_size)) * (valid_total / batch_size)
+        if invalid_id is not None:
+            left_mass = self._prefix_sum(inv_leaf)
+            values = th.where(values >= left_mass, values + inv_prob, values)
 
         # get proportional prioritization
-        leaf_ids, leaf_values = list(zip(*[self.get_leaf_id_and_value(v) for v in values]))
+        max_v = max(0.0, valid_total * (1.0 - 1e-6))
+        leaf_ids, leaf_values = list(zip(*[self.get_leaf_id_and_value(min(float(v), max_v)) for v in values]))
         leaf_ids = th.tensor(leaf_ids, dtype=th.long)
         leaf_values = th.tensor(leaf_values, dtype=th.float32)
 
-        indices = leaf_ids - (self.buf_len - 1)
+        indices = leaf_ids - (self.capacity - 1)
         assert 0 <= indices.min()
         assert indices.max() < self.buf_len
 
-        prob_ary = leaf_values / self.tree[beg:end].min()
+        if invalid_id is not None and beg <= inv_leaf < end:
+            left_min = float(self.tree[beg:inv_leaf].min()) if inv_leaf > beg else float('inf')
+            right_min = float(self.tree[inv_leaf + 1:end].min()) if inv_leaf + 1 < end else float('inf')
+            min_prob = min(left_min, right_min)
+        else:
+            min_prob = float(self.tree[beg:end].min())
+        min_prob = max(min_prob, 1e-8)
+
+        prob_ary = leaf_values / min_prob
         weights = th.pow(prob_ary, -per_beta)
         return indices, weights
