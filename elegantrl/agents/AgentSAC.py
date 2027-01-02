@@ -71,7 +71,8 @@ class AgentSAC(AgentBase):
 
         '''objective of alpha (temperature parameter automatic adjustment)'''
         action_pg, logprob = self.act.get_action_logprob(state)  # policy gradient
-        obj_alpha = (self.alpha_log * (self.target_entropy - logprob).detach()).mean()
+        alpha = self.alpha_log.exp()
+        obj_alpha = (alpha * (self.target_entropy - logprob).detach()).mean()
         self.optimizer_backward(self.alpha_optim, obj_alpha)
 
         '''objective of actor'''
@@ -138,7 +139,8 @@ class AgentModSAC(AgentSAC):  # Modified SAC using reliable_lambda and Two Time-
 
         '''objective of alpha (temperature parameter automatic adjustment)'''
         action_pg, logprob = self.act.get_action_logprob(state)  # policy gradient
-        obj_alpha = (self.alpha_log * (self.target_entropy - logprob).detach()).mean()
+        alpha = self.alpha_log.exp()
+        obj_alpha = (alpha * (self.target_entropy - logprob).detach()).mean()
         self.optimizer_backward(self.alpha_optim, obj_alpha)
 
         '''objective of actor'''
@@ -193,7 +195,7 @@ class ActorSAC(ActorBase):
         action = dist.rsample()
 
         action_tanh = action.tanh()
-        logprob = dist.log_prob(a_avg)
+        logprob = dist.log_prob(action)
         logprob -= (-action_tanh.pow(2) + 1.000001).log()  # fix logprob using the derivative of action.tanh()
         return action_tanh, logprob.sum(1)
 
