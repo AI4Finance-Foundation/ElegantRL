@@ -104,7 +104,7 @@ class PointChasingVecEnv:
         self.if_discrete = False
 
         self.num_envs = env_num
-        self.device = th.device("cpu" if sim_gpu_id == -1 else f"cuda:{sim_gpu_id}")
+        self.device = th.device(f"cuda:{sim_gpu_id}" if (th.cuda.is_available() and (sim_gpu_id >= 0)) else "cpu")
 
     def reset(self, **_kwargs) -> Tuple[TEN, dict]:
         self.p0s = th.zeros((self.num_envs, self.dim), dtype=th.float32, device=self.device)
@@ -199,14 +199,14 @@ class PointChasingDiscreteEnv(PointChasingEnv):
     def get_action(self, state: ARY) -> int:
         action_ary = PointChasingEnv.get_action(state)
         action_idx = 0
-        for dim in range(self.dim):
-            action_value = action_ary[dim]
+        for i in range(self.dim):
+            action_value = action_ary[i]
             if action_value < -0.5:
-                action_idx += dim ** 3 * 0
+                action_idx += 3 ** i * 0
             elif action_value < +0.5:
-                action_idx += dim ** 3 * 1
+                action_idx += 3 ** i * 1
             else:
-                action_idx += dim ** 3 * 2
+                action_idx += 3 ** i * 2
         return action_idx
 
 
