@@ -175,15 +175,17 @@ def test_replay_buffer_update_cum_rewards_wraparound():
     buf.update_cum_rewards(fake_cum_rewards)
     assert th.allclose(buf.cum_rewards[4:6], fake_cum_rewards(buf.rewards[4:6], buf.undones[4:6]))
 
-    # Wraparound update of size 4: writes [6:8] then [0:2], new p = 2.
+    # Wraparound update of size 4: writes [6:8] then [0:2], new p = 2 (O(add_size) slice).
+    prev_mid = buf.cum_rewards[2:6].clone()
     buf.update(_make_transition_batch(6, 10, num_seqs=2))
     buf.update_cum_rewards(fake_cum_rewards)
 
-    chronological_r = th.cat((buf.rewards[2:8], buf.rewards[0:2]), dim=0)
-    chronological_u = th.cat((buf.undones[2:8], buf.undones[0:2]), dim=0)
+    chronological_r = th.cat((buf.rewards[6:8], buf.rewards[0:2]), dim=0)
+    chronological_u = th.cat((buf.undones[6:8], buf.undones[0:2]), dim=0)
     expected = fake_cum_rewards(chronological_r, chronological_u)
-    assert th.allclose(buf.cum_rewards[2:8], expected[:6])
-    assert th.allclose(buf.cum_rewards[0:2], expected[6:])
+    assert th.allclose(buf.cum_rewards[6:8], expected[:2])
+    assert th.allclose(buf.cum_rewards[0:2], expected[2:])
+    assert th.allclose(buf.cum_rewards[2:6], prev_mid)
     assert (buf.cum_rewards != -999.0).all()
 
     # Full-capacity wraparound update of size == max_size when p == 2 (wraps across [2:8] and [0:2]).
@@ -269,10 +271,11 @@ def test_sum_tree_wraparound_low_valid_priority_and_o_add_size_cum_rewards():
         return rewards * 2.0
 
     buf.cum_rewards.fill_(-999.0)
-    buf.update(_make_transition_batch(12, 15, num_seqs=1))  # wraps 1 row at [9:10] and 2 rows at [0:2]
-    assert buf.p == 4 and buf.add_size == 3
+    buf.update(_make_transition_batch(12, 15, num_seqs=1))  # non-wrapped [2:5], p=5
+    buf.update(_make_transition_batch(15, 23, num_seqs=1))  # wraps 5 rows at [5:10] and 3 rows at [0:3], p=3
+    assert buf.p == 3 and buf.add_size == 8
     buf.update_cum_rewards(tracking_cum)
-    assert seen_lens == [3]
-    assert th.allclose(buf.cum_rewards[9:10], buf.rewards[9:10] * 2.0)
-    assert th.allclose(buf.cum_rewards[0:2], buf.rewards[0:2] * 2.0)
-    assert (buf.cum_rewards[4:9] == -999.0).all()
+    assert seen_lens == [8]
+    assert th.allclose(buf.cum_rewards[5:10], buf.rewards[5:10] * 2.0)
+    assert th.allclose(buf.cum_rewards[0:3], buf.rewards[0:3] * 2.0)
+    assert (buf.cum_rewards[3:5] == -999.0).all()
