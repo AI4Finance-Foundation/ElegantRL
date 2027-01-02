@@ -30,6 +30,7 @@ class AgentDQN(AgentBase):
         self.explore_rate = getattr(args, "explore_rate", 0.25)  # set for `self.act.get_action()`
         # the probability of choosing action randomly in epsilon-greedy
 
+    @th.no_grad()
     def explore_action(self, state: TEN) -> TEN:
         return self.act.get_action(state, explore_rate=self.explore_rate)[:, 0]
 
@@ -43,10 +44,11 @@ class AgentDQN(AgentBase):
                 state, action, reward, undone, unmask, next_state = buffer.sample(self.batch_size)
                 is_weight, is_index = None, None
 
-            next_q = self.cri_target.get_q_value(next_state).max(dim=1)[0]  # next q_values
+            next_q = self.cri_target.get_q_value(next_state).amax(dim=1)  # next q_values
             q_label = reward + undone * self.gamma * next_q
 
-        q_value = self.cri.get_q_value(state).gather(dim=1, index=action.unsqueeze(1).long()).squeeze(1)
+        action_idx = action.long().unsqueeze(1)
+        q_value = self.cri.get_q_value(state).gather(dim=1, index=action_idx).squeeze(1)
         td_error = self.criterion(q_value, q_label) * unmask
         if self.if_use_per:
             obj_critic = (td_error * is_weight).mean()
@@ -54,25 +56,41 @@ class AgentDQN(AgentBase):
         else:
             obj_critic = td_error.mean()
         if self.lambda_fit_cum_r != 0:
-            cum_reward_mean = buffer.cum_rewards[buffer.ids0, buffer.ids1].detach_().mean()
-            obj_critic += self.criterion(cum_reward_mean, q_value.mean()) * self.lambda_fit_cum_r
+            cum_reward_mean = buffer.cum_rewards[buffer.ids0, buffer.ids1].detach().mean()
+            obj_critic = obj_critic + self.criterion(cum_reward_mean, q_value.mean()) * self.lambda_fit_cum_r
         self.optimizer_backward(self.cri_optimizer, obj_critic)
         self.soft_update(self.cri_target, self.cri, self.soft_update_tau)
 
         obj_actor = q_value.detach().mean()
         return obj_critic.item(), obj_actor.item()
 
+    @th.no_grad()
     def get_cumulative_rewards(self, rewards: TEN, undones: TEN) -> TEN:
-        returns = th.empty_like(rewards)
-
         masks = undones * self.gamma
         horizon_len = rewards.shape[0]
+        if horizon_len == 0:
+            return th.empty_like(rewards)
 
         last_state = self.last_state
-        next_value = self.act_target.get_q_value(last_state).max(dim=1)[0].detach()  # actor is Q Network in DQN style
-        for t in range(horizon_len - 1, -1, -1):
-            returns[t] = next_value = rewards[t] + masks[t] * next_value
-        return returns
+        next_value = self.act_target.get_q_value(last_state).amax(dim=1)  # actor is Q Network in DQN style
+        if horizon_len == 1:
+            return rewards + masks * next_value
+
+        # Parallel Hillis-Steele associative prefix scan for r[t] = rewards[t] + masks[t] * r[t + 1]
+        a = masks
+        b = rewards.clone()
+        b[-1].addcmul_(masks[-1], next_value)
+        step = 1
+        while step * 2 < horizon_len:
+            end = horizon_len - step
+            b_next = b.clone()
+            b_next[:end].addcmul_(a[:end], b[step:])
+            b = b_next
+            a = a[:-step] * a[step:]
+            step <<= 1
+        end = horizon_len - step
+        b[:end].addcmul_(a[:end], b[step:])
+        return b
 
 
 class AgentDoubleDQN(AgentDQN):
@@ -104,11 +122,14 @@ class AgentDoubleDQN(AgentDQN):
                 state, action, reward, undone, unmask, next_state = buffer.sample(self.batch_size)
                 is_weight, is_index = None, None
 
-            next_q = th.min(*self.cri_target.get_q1_q2(next_state)).max(dim=1)[0]
+            q1_next, q2_next = self.cri_target.get_q1_q2(next_state)
+            next_q = th.minimum(q1_next, q2_next).amax(dim=1)
             q_label = reward + undone * self.gamma * next_q
 
-        q_value1, q_value2 = [qs.gather(dim=1, index=action.unsqueeze(1).long()).squeeze(1)
-                              for qs in self.cri.get_q1_q2(state)]
+        action_idx = action.long().unsqueeze(1)
+        q1, q2 = self.cri.get_q1_q2(state)
+        q_value1 = q1.gather(dim=1, index=action_idx).squeeze(1)
+        q_value2 = q2.gather(dim=1, index=action_idx).squeeze(1)
         td_error = (self.criterion(q_value1, q_label) + self.criterion(q_value2, q_label)) * unmask
         if self.if_use_per:
             obj_critic = (td_error * is_weight).mean()
@@ -116,9 +137,11 @@ class AgentDoubleDQN(AgentDQN):
         else:
             obj_critic = td_error.mean()
         if self.lambda_fit_cum_r != 0:
-            cum_reward_mean = buffer.cum_rewards[buffer.ids0, buffer.ids1].detach_().mean()
-            obj_critic += (self.criterion(cum_reward_mean, q_value1.mean()) +
-                           self.criterion(cum_reward_mean, q_value2.mean()))
+            cum_reward_mean = buffer.cum_rewards[buffer.ids0, buffer.ids1].detach().mean()
+            obj_critic = obj_critic + (
+                self.criterion(cum_reward_mean, q_value1.mean())
+                + self.criterion(cum_reward_mean, q_value2.mean())
+            ) * self.lambda_fit_cum_r
         self.optimizer_backward(self.cri_optimizer, obj_critic)
         self.soft_update(self.cri_target, self.cri, self.soft_update_tau)
 
@@ -179,12 +202,11 @@ class QNetBase(nn.Module):  # nn.Module is a standard PyTorch Network
         q_value = self.net(state)
         return q_value
 
-    def get_action(self, state: TEN, explore_rate: float):  # return the index List[int] of discrete action
-        if explore_rate < th.rand(1):
-            action = self.get_q_value(state).argmax(dim=1, keepdim=True)
-        else:
-            action = th.randint(self.action_dim, size=(state.shape[0], 1))
-        return action
+    @th.no_grad()
+    def get_action(self, state: TEN, explore_rate: float) -> TEN:  # return the index List[int] of discrete action
+        if explore_rate <= 0.0 or (explore_rate < 1.0 and explore_rate < th.rand(1).item()):
+            return self.get_q_value(state).argmax(dim=1, keepdim=True)
+        return th.randint(self.action_dim, size=(state.shape[0], 1), device=state.device)
 
 
 class QNetwork(QNetBase):
