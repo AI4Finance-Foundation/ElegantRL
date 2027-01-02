@@ -64,13 +64,15 @@ class Evaluator:
         self.eval_step_counter = self.total_step
 
         rewards_step_ten = self.get_cumulative_rewards_and_step(actor)
+        if rewards_step_ten.numel() == 0:
+            return
 
         returns = rewards_step_ten[:, 0]  # episodic cumulative returns of an
         steps = rewards_step_ten[:, 1]  # episodic step number
         avg_r = returns.mean().item()
-        std_r = returns.std().item()
+        std_r = returns.std().item() if returns.numel() > 1 else 0.0
         avg_s = steps.mean().item()
-        std_s = steps.std().item()
+        std_s = steps.std().item() if steps.numel() > 1 else 0.0
 
         train_time = int(time.time() - self.start_time)
         value_tuple = [v for v in logging_tuple if isinstance(v, (int, float))]
@@ -141,7 +143,9 @@ class Evaluator:
         rewards_step_list = [get_cumulative_rewards_and_step_from_vec_env(self.env, actor)
                              for _ in range(max(1, self.eval_times // self.env.num_envs))]
         rewards_step_list = sum(rewards_step_list, [])
-        rewards_step_ten = th.tensor(rewards_step_list)
+        if len(rewards_step_list) == 0:
+            return th.empty((0, 2), dtype=th.float32)
+        rewards_step_ten = th.tensor(rewards_step_list, dtype=th.float32)
         return rewards_step_ten  # rewards_steps_ten.shape[1] == 2
 
     def save_training_curve_jpg(self):
@@ -178,19 +182,20 @@ def get_rewards_and_steps(env, actor, if_render: bool = False) -> Tuple[float, i
     state, info_dict = env.reset()
     episode_steps = 0
     cumulative_returns = 0.0  # sum of rewards in an episode
-    for episode_steps in range(max_step):
-        tensor_state = th.as_tensor(state, dtype=th.float32, device=device).unsqueeze(0)
-        tensor_action = actor(tensor_state)
-        action = tensor_action.detach().cpu().numpy()[0]  # not need detach(), because using th.no_grad() outside
-        state, reward, terminated, truncated, _ = env.step(action)
-        cumulative_returns += reward
+    with th.no_grad():
+        for episode_steps in range(max_step):
+            tensor_state = th.as_tensor(state, dtype=th.float32, device=device).unsqueeze(0)
+            tensor_action = actor(tensor_state)
+            action = tensor_action.detach().cpu().numpy()[0]  # not need detach(), because using th.no_grad() outside
+            state, reward, terminated, truncated, _ = env.step(action)
+            cumulative_returns += reward
 
-        if if_render:
-            env.render()
-        if terminated or truncated:
-            break
-    else:
-        print("| get_rewards_and_step: WARNING. max_step > 12345", flush=True)
+            if if_render:
+                env.render()
+            if terminated or truncated:
+                break
+        else:
+            print("| get_rewards_and_step: WARNING. max_step > 12345", flush=True)
 
     env_unwrapped = getattr(env, 'unwrapped', env)
     cumulative_returns = getattr(env_unwrapped, 'cumulative_returns', cumulative_returns)
@@ -198,7 +203,9 @@ def get_rewards_and_steps(env, actor, if_render: bool = False) -> Tuple[float, i
 
 
 def get_cumulative_rewards_and_step_from_vec_env(env, actor) -> List[Tuple[float, int]]:
-    device = env.device
+    actor_param = next(actor.parameters(), None)
+    device = getattr(env, 'device', actor_param.device if actor_param is not None else th.device("cpu"))
+    actor_device = actor_param.device if actor_param is not None else device
     env_num = env.num_envs
     max_step = env.max_step
     '''get returns and dones (GPU)'''
@@ -206,17 +213,24 @@ def get_cumulative_rewards_and_step_from_vec_env(env, actor) -> List[Tuple[float
     dones = th.empty((max_step, env_num), dtype=th.bool, device=device)
 
     state, info_dict = env.reset()  # must reset in vectorized env
-    for t in range(max_step):
-        action = actor(state.to(device))
-        # assert action.shape == (num_envs, ) if if_discrete else (num_envs, action_dim)
-        state, reward, terminal, truncate, info_dict = env.step(action)
+    with th.no_grad():
+        for t in range(max_step):
+            state_tensor = th.as_tensor(state, dtype=th.float32, device=actor_device)
+            action = actor(state_tensor)
+            if action.device != device:
+                action = action.to(device)
+            # assert action.shape == (num_envs, ) if if_discrete else (num_envs, action_dim)
+            state, reward, terminal, truncate, info_dict = env.step(action)
 
-        returns[t] = reward
-        dones[t] = th.logical_or(terminal, truncate)
+            returns[t] = th.as_tensor(reward, dtype=th.float32, device=device)
+            dones[t] = th.logical_or(
+                th.as_tensor(terminal, dtype=th.bool, device=device),
+                th.as_tensor(truncate, dtype=th.bool, device=device),
+            )
 
     '''get cumulative returns and step'''
     if hasattr(env, 'cumulative_returns'):  # GPU
-        returns_step_list = [(ret, env.max_step) for ret in env.cumulative_returns]
+        returns_step_list = [(float(ret), env.max_step) for ret in env.cumulative_returns]
     else:  # CPU
         returns = returns.cpu()
         dones = dones.cpu()
@@ -235,6 +249,11 @@ def get_cumulative_rewards_and_step_from_vec_env(env, actor) -> List[Tuple[float
                 returns_step_list.append((reward_sum, steps_num))
 
                 j0 = j1
+
+        if len(returns_step_list) == 0:
+            returns_step_list = [
+                (returns[:, i].sum().item(), max_step) for i in range(env_num)
+            ]
     return returns_step_list
 
 
