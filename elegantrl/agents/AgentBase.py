@@ -58,6 +58,7 @@ class AgentBase:
         '''optimizer'''
         self.act_optimizer: Optional[th.optim] = None
         self.cri_optimizer: Optional[th.optim] = None
+        self._amp_grad_scaler = None
 
         self.criterion = getattr(args, 'criterion', th.nn.MSELoss(reduction="none"))
         self.if_vec_env = self.num_envs > 1  # use vectorized environment (vectorized simulator)
@@ -73,9 +74,11 @@ class AgentBase:
         else:
             return self._explore_one_env(env=env, horizon_len=horizon_len)
 
+    @th.no_grad()
     def explore_action(self, state: TEN) -> TEN:
         return self.act.get_action(state, action_std=self.explore_noise_std)
 
+    @th.no_grad()
     def _explore_one_env(self, env, horizon_len: int) -> tuple[TEN, TEN, TEN, TEN, TEN]:
         """
         Collect trajectories through the actor-environment interaction for a **single** environment instance.
@@ -90,12 +93,12 @@ class AgentBase:
             `undones.shape == (horizon_len, num_envs)`
             `unmasks.shape == (horizon_len, num_envs)`
         """
-        states = th.zeros((horizon_len, self.state_dim), dtype=th.float32).to(self.device)
-        actions = th.zeros((horizon_len, self.action_dim), dtype=th.float32).to(self.device) \
-            if not self.if_discrete else th.zeros(horizon_len, dtype=th.int32).to(self.device)
-        rewards = th.zeros(horizon_len, dtype=th.float32).to(self.device)
-        terminals = th.zeros(horizon_len, dtype=th.bool).to(self.device)
-        truncates = th.zeros(horizon_len, dtype=th.bool).to(self.device)
+        states = th.empty((horizon_len, self.state_dim), dtype=th.float32, device=self.device)
+        actions = th.empty((horizon_len, self.action_dim), dtype=th.float32, device=self.device) \
+            if not self.if_discrete else th.empty(horizon_len, dtype=th.int32, device=self.device)
+        rewards = th.empty(horizon_len, dtype=th.float32, device=self.device)
+        terminals = th.empty(horizon_len, dtype=th.bool, device=self.device)
+        truncates = th.empty(horizon_len, dtype=th.bool, device=self.device)
 
         state = self.last_state
         for t in range(horizon_len):
@@ -119,7 +122,6 @@ class AgentBase:
         self.last_state = state  # state.shape == (1, state_dim) for a single env.
         '''add dim1=1 below for workers buffer_items concat'''
         states = states.view((horizon_len, 1, self.state_dim))
-        actions = actions.view((horizon_len, 1, self.action_dim if not self.if_discrete else 1))
         actions = actions.view((horizon_len, 1, self.action_dim)) \
             if not self.if_discrete else actions.view((horizon_len, 1))
         rewards = (rewards * self.reward_scale).view((horizon_len, 1))
@@ -127,6 +129,7 @@ class AgentBase:
         unmasks = th.logical_not(truncates).view((horizon_len, 1))
         return states, actions, rewards, undones, unmasks
 
+    @th.no_grad()
     def _explore_vec_env(self, env, horizon_len: int) -> tuple[TEN, TEN, TEN, TEN, TEN]:
         """
         Collect trajectories through the actor-environment interaction for a **vectorized** environment instance.
@@ -141,12 +144,12 @@ class AgentBase:
             `undones.shape == (horizon_len, num_envs)`
             `unmasks.shape == (horizon_len, num_envs)`
         """
-        states = th.zeros((horizon_len, self.num_envs, self.state_dim), dtype=th.float32).to(self.device)
-        actions = th.zeros((horizon_len, self.num_envs, self.action_dim), dtype=th.float32).to(self.device) \
-            if not self.if_discrete else th.zeros((horizon_len, self.num_envs), dtype=th.int32).to(self.device)
-        rewards = th.zeros((horizon_len, self.num_envs), dtype=th.float32).to(self.device)
-        terminals = th.zeros((horizon_len, self.num_envs), dtype=th.bool).to(self.device)
-        truncates = th.zeros((horizon_len, self.num_envs), dtype=th.bool).to(self.device)
+        states = th.empty((horizon_len, self.num_envs, self.state_dim), dtype=th.float32, device=self.device)
+        actions = th.empty((horizon_len, self.num_envs, self.action_dim), dtype=th.float32, device=self.device) \
+            if not self.if_discrete else th.empty((horizon_len, self.num_envs), dtype=th.int32, device=self.device)
+        rewards = th.empty((horizon_len, self.num_envs), dtype=th.float32, device=self.device)
+        terminals = th.empty((horizon_len, self.num_envs), dtype=th.bool, device=self.device)
+        truncates = th.empty((horizon_len, self.num_envs), dtype=th.bool, device=self.device)
 
         state = self.last_state  # last_state.shape == (num_envs, state_dim)
         for t in range(horizon_len):
@@ -176,13 +179,16 @@ class AgentBase:
         if self.lambda_fit_cum_r != 0:
             buffer.update_cum_rewards(get_cumulative_rewards=self.get_cumulative_rewards)
 
+        prev_grad_enabled = th.is_grad_enabled()
         th.set_grad_enabled(True)
-        update_times = int(buffer.cur_size * self.repeat_times / self.batch_size)
-        for update_t in range(update_times):
-            obj_critic, obj_actor = self.update_objectives(buffer=buffer, update_t=update_t)
-            objs_critic.append(obj_critic)
-            objs_actor.append(obj_actor) if isinstance(obj_actor, float) else None
-        th.set_grad_enabled(False)
+        try:
+            update_times = int(buffer.cur_size * self.repeat_times / self.batch_size)
+            for update_t in range(update_times):
+                obj_critic, obj_actor = self.update_objectives(buffer=buffer, update_t=update_t)
+                objs_critic.append(obj_critic)
+                objs_actor.append(obj_actor) if isinstance(obj_actor, float) else None
+        finally:
+            th.set_grad_enabled(prev_grad_enabled)
 
         obj_avg_critic = np.nanmean(objs_critic) if len(objs_critic) else 0.0
         obj_avg_actor = np.nanmean(objs_actor) if len(objs_actor) else 0.0
@@ -223,6 +229,7 @@ class AgentBase:
             obj_actor = th.tensor(th.nan)
         return obj_critic.item(), obj_actor.item()
 
+    @th.no_grad()
     def get_cumulative_rewards(self, rewards: TEN, undones: TEN) -> TEN:
         cum_rewards = th.empty_like(rewards)
 
@@ -247,6 +254,17 @@ class AgentBase:
         clip_grad_norm_(parameters=optimizer.param_groups[0]["params"], max_norm=self.clip_grad_norm)
         optimizer.step()
 
+    def _get_amp_grad_scaler(self):
+        amp_scale = self._amp_grad_scaler
+        if amp_scale is None:
+            if hasattr(th, "amp") and hasattr(th.amp, "GradScaler"):
+                device_type = "cuda" if th.cuda.is_available() else "cpu"
+                amp_scale = th.amp.GradScaler(device_type, enabled=(device_type == "cuda"))
+            else:
+                amp_scale = th.cuda.amp.GradScaler(enabled=th.cuda.is_available())
+            self._amp_grad_scaler = amp_scale
+        return amp_scale
+
     def optimizer_backward_amp(self, optimizer: th.optim, objective: TEN):  # automatic mixed precision
         """minimize the optimization objective via update the network parameters
 
@@ -255,7 +273,7 @@ class AgentBase:
         optimizer: `optimizer = th.optim.SGD(net.parameters(), learning_rate)`
         objective: `objective = net(...)` the optimization objective, sometimes is a loss function.
         """
-        amp_scale = th.cuda.amp.GradScaler()  # write in __init__()
+        amp_scale = self._get_amp_grad_scaler()
 
         optimizer.zero_grad()
         amp_scale.scale(objective).backward()  # loss.backward()
@@ -274,8 +292,39 @@ class AgentBase:
         current_net: current network update via an optimizer
         tau: tau of soft target update: `target_net = target_net * (1-tau) + current_net * tau`
         """
-        for tar, cur in zip(target_net.parameters(), current_net.parameters()):
-            tar.data.copy_(cur.data * tau + tar.data * (1.0 - tau))
+        if target_net is current_net:
+            return
+        tar_params = [p.data for p in target_net.parameters()]
+        cur_params = [p.data for p in current_net.parameters()]
+        num_params = min(len(tar_params), len(cur_params))
+        if num_params == 0:
+            return
+        if len(tar_params) != len(cur_params):
+            tar_params = tar_params[:num_params]
+            cur_params = cur_params[:num_params]
+
+        device0 = tar_params[0].device
+        dtype0 = tar_params[0].dtype
+        if dtype0.is_floating_point and all(
+            tar_data.dtype == dtype0
+            and cur_data.dtype == dtype0
+            and tar_data.device == device0
+            and cur_data.device == device0
+            for tar_data, cur_data in zip(tar_params, cur_params)
+        ):
+            th._foreach_lerp_(tar_params, cur_params, tau)
+            return
+
+        for tar_data, cur_data in zip(tar_params, cur_params):
+            if (
+                tar_data.is_floating_point()
+                and cur_data.is_floating_point()
+                and tar_data.dtype == cur_data.dtype
+                and tar_data.device == cur_data.device
+            ):
+                tar_data.lerp_(cur_data, tau)
+            else:
+                tar_data.copy_(cur_data * tau + tar_data * (1.0 - tau))
 
     def save_or_load_agent(self, cwd: str, if_save: bool):
         """save or load training files for Agent
