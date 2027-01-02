@@ -221,6 +221,27 @@ def test_ppo_clipped_surrogate_values_and_gradients():
         th.randint = orig_randint
 
 
+@pytest.mark.parametrize("agent_cls", [AgentPPO, AgentA2C])
+def test_critic_values_bound_truncated_batches(agent_cls):
+    agent = agent_cls(net_dims=[16], state_dim=4, action_dim=2, gpu_id=-1, args=_make_config(num_envs=3))
+    agent.last_state = th.randn(3, 4)
+    states = th.randn(701, 3, 4)
+    with th.no_grad():
+        expected = agent.cri(states).squeeze(-1)
+    batches = []
+    hook = agent.cri.register_forward_pre_hook(lambda _, inputs: batches.append(inputs[0].numel() // 4))
+    try:
+        values = agent._critic_values(states, 1024 // 3)
+        th.testing.assert_close(values, expected)
+        assert not values.requires_grad
+        mask = th.zeros_like(values, dtype=th.bool)
+        adv = agent.get_advantages(states, th.ones_like(values), ~mask, mask, values)
+        th.testing.assert_close(adv, th.ones_like(values))
+        assert max(batches) <= 1024
+    finally:
+        hook.remove()
+
+
 @pytest.mark.parametrize("if_use_v_trace", [True, False])
 def test_get_advantages_does_not_mutate_inputs(if_use_v_trace):
     th.manual_seed(1)

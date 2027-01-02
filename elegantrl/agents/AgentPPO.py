@@ -152,15 +152,29 @@ class AgentPPO(AgentBase):
             adv_std = advantages.new_zeros(())
         return (advantages - advantages.mean()) / (adv_std + 1e-5)
 
+    @th.no_grad()
+    def _critic_values(self, states: TEN, batch_size: int) -> TEN:
+        """Evaluate rollout values without retaining all chunks for a final cat."""
+        first = self.cri(states[:batch_size]).squeeze(-1)
+        if len(states) <= batch_size:
+            return first
+
+        # The critic output may have a different dtype from the input states.
+        values = first.new_empty((len(states), *first.shape[1:]))
+        values[:batch_size] = first
+        del first
+        for start in range(batch_size, len(states), batch_size):
+            chunk = states[start:start + batch_size]
+            values[start:start + batch_size] = self.cri(chunk).squeeze(-1)
+        return values
+
     def update_net(self, buffer) -> tuple[float, float, float]:
         buffer_size = buffer[0].shape[0]
 
         '''get advantages reward_sums'''
         with th.no_grad():
             states, actions, logprobs, rewards, undones, unmasks = buffer
-            bs = max(1, 2 ** 10 // self.num_envs)  # set a smaller 'batch_size' to avoid CUDA OOM
-            values = [self.cri(states[i:i + bs]) for i in range(0, buffer_size, bs)]
-            values = th.cat(values, dim=0).squeeze(-1)  # values.shape == (buffer_size, )
+            values = self._critic_values(states, max(1, 1024 // self.num_envs))
 
             advantages = self.get_advantages(states, rewards, undones, unmasks, values)  # shape == (buffer_size, )
             reward_sums = advantages + values  # reward_sums.shape == (buffer_size, )
@@ -233,7 +247,7 @@ class AgentPPO(AgentBase):
         truncated = th.logical_not(unmasks)
         if th.any(truncated):
             rewards = rewards.clone()
-            rewards[truncated] += self.cri(states[truncated]).squeeze(1).detach()
+            rewards[truncated] += self._critic_values(states[truncated], 1024)
             masks = undones.masked_fill(truncated, 0) * self.gamma
         else:
             masks = undones * self.gamma
@@ -283,9 +297,7 @@ class AgentA2C(AgentPPO):
         '''get advantages reward_sums'''
         with th.no_grad():
             states, actions, logprobs, rewards, undones, unmasks = buffer
-            bs = max(1, 2 ** 10 // self.num_envs)  # set a smaller 'batch_size' to avoid CUDA OOM
-            values = [self.cri(states[i:i + bs]) for i in range(0, buffer_size, bs)]
-            values = th.cat(values, dim=0).squeeze(-1)  # values.shape == (buffer_size, )
+            values = self._critic_values(states, max(1, 1024 // self.num_envs))
 
             advantages = self.get_advantages(states, rewards, undones, unmasks, values)  # shape == (buffer_size, )
             reward_sums = advantages + values  # reward_sums.shape == (buffer_size, )
