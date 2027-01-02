@@ -107,7 +107,7 @@ class Config:
 
     def get_if_off_policy(self) -> bool:
         agent_name = self.agent_class.__name__ if self.agent_class else ''
-        on_policy_names = ('SARSA', 'VPG', 'A2C', 'A3C', 'TRPO', 'PPO', 'MPO')
+        on_policy_names = ('SARSA', 'VPG', 'A2C', 'A3C', 'TRPO', 'PPO', 'MPO', 'GRPO')
         return all([agent_name.find(s) == -1 for s in on_policy_names])
 
     def print_config(self):

@@ -57,9 +57,11 @@ ElegantRL ([website](https://elegantrl.readthedocs.io/en/latest/index.html)) is 
   
 ElegantRL implements the following model-free deep reinforcement learning (DRL) algorithms:
 
-- **DDPG, TD3, SAC, PPO, REDQ** for continuous actions in single-agent environment,
-- **DQN, Double DQN, D3QN** for discrete actions in single-agent environment,
+- **DDPG, TD3, SAC, PPO, GRPO, REDQ** for continuous actions in single-agent environment,
+- **DQN, Double DQN, D3QN, GRPO** for discrete actions in single-agent environment,
 - **QMIX, VDN, MADDPG, MAPPO, MATD3** in multi-agent environment.
+
+For critic-free on-policy training, see the [GRPO demo](examples/demo_GRPO.py). It uses `AgentDiscreteGRPO` for CartPole and `AgentGRPO` for Pendulum. Both require Gymnasium and a PyTorch build with `Tensor.scatter_reduce`. The learning curve shows reference KL under `objC` (zero by default) and the clipped policy objective under `objA`.
 
 For more details of DRL algorithms, please refer to the educational webpage [OpenAI Spinning Up](https://spinningup.openai.com/en/latest/).
 
