@@ -144,6 +144,14 @@ def test_ou_noise_statistical_mean_reversion_and_shapes():
     val = ou_scalar()
     assert isinstance(val, (float, np.floating))
 
+    # Array-valued theta / mu should not fail boolean truthiness checks
+    ou_arr = OrnsteinUhlenbeckNoise(size=2, theta=np.array([0.15, 0.25]), sigma=0.0, ou_noise=0.0, dt=0.1, mu=np.zeros(2))
+    assert np.allclose(ou_arr(), np.zeros(2))
+    ou_arr.mu = np.array([1.0, -2.0])
+    assert np.allclose(ou_arr(), np.array([0.015, -0.05]), atol=1e-12)
+    ou_arr.theta = np.zeros(2)
+    assert np.allclose(ou_arr(), np.array([0.015, -0.05]), atol=1e-12)
+
     with pytest.raises(ValueError):
         OrnsteinUhlenbeckNoise(size=2, dt=-0.01)
 
@@ -221,9 +229,13 @@ def test_actor_get_action_noise_clip_deterministic_and_no_grad():
     assert th.equal(det_a, det_b)
     assert th.allclose(det_a, action_avg)
 
-    # Zero noise_clip fast path also avoids RNG
+    # Zero / negative noise_clip fast path also avoids RNG for tensor action_std
     clip0_a = actor.get_action(state, action_std=0.5, noise_clip=0.0)
     assert th.equal(clip0_a, action_avg)
+    clip_neg_tensor = actor.get_action(state, action_std=th.tensor(0.1), noise_clip=-0.1)
+    assert th.equal(clip_neg_tensor, action_avg)
+    clip_zero_tensor = actor.get_action(state, action_std=th.tensor(0.1), noise_clip=0.0)
+    assert th.equal(clip_zero_tensor, action_avg)
 
     # Non-CPU device consistency (meta device)
     with th.device("meta"):
